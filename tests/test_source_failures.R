@@ -81,7 +81,8 @@ stopifnot(run$validation_status == "pass", identical(run$excluded_markets, "IN")
             function(s) grepl(s, market_failure_detail(run$results$IN), fixed = TRUE), logical(1))))
 other_stale <- function(country_code, ...) result(country_code, if (country_code == "CA") "2026-08-20" else "2026-09-24")
 blocked <- fetch_chart_run(c("us", "ca"), fetch_country = other_stale, sleep = no_sleep, fail_on_error = FALSE)
-stopifnot(blocked$validation_status == "fail", blocked$results$CA$failure_type == "stale_publication")
+stopifnot(blocked$validation_status == "partial", identical(blocked$affected_markets, "CA"),
+          !"CA" %in% blocked$charts$country_code, blocked$results$CA$failure_type == "stale_publication")
 ahead <- function(country_code, ...) result(country_code, if (country_code == "IN") "2026-10-01" else "2026-09-24")
 stopifnot(fetch_chart_run("in", fetch_country = ahead, sleep = no_sleep, fail_on_error = FALSE)$validation_status == "fail")
 
@@ -115,8 +116,10 @@ run <- fetch_chart_run(c("us", "in", "ca"), fetch_country = broken, fail_on_erro
 stopifnot(run$results$IN$failure_type == "unexpected_error", run$results$CA$status == "success",
           run$results$US$status == "success", !checkpoints[[1]]$complete)
 
+# HTTP 404 counts as a failure, also for India.
 missing <- function(country_code, ...) result(country_code, status = if (country_code == "IN") "unavailable" else "success")
-stopifnot(fetch_chart_run(c("us", "in"), fetch_country = missing, fail_on_error = FALSE)$validation_status == "fail")
+run <- fetch_chart_run(c("us", "in"), fetch_country = missing, fail_on_error = FALSE)
+stopifnot(run$validation_status == "partial", identical(run$affected_markets, "IN"), !length(run$excluded_markets))
 
 # Exercise the real writer/main with a deterministic 56-source frozen-IN run.
 real_fetch <- fetch_kworb_country
@@ -139,7 +142,8 @@ stopifnot(!"IN" %in% saved$charts$country_code, nrow(saved$results$IN$data) == 0
 history_folder <- file.path(directory, "history", "chart_period=2026-09-24")
 history_rows <- read.csv(gzfile(file.path(history_folder, "charts.csv.gz")))
 stopifnot(nrow(history_rows) == 55L * 200L, !"IN" %in% history_rows$country_code)
-fetch_kworb_country <- other_stale
+fetch_kworb_country <- function(country_code, ...) result(
+  country_code, status = if (country_code == "GLOBAL") "failed" else "success")
 stopifnot(fetch_validate_main(directory) == 1L,
           !file.exists(file.path(directory, "chart-run.rds")))
 fetch_kworb_country <- real_fetch

@@ -53,6 +53,9 @@ jobs:
       critical_failure_count: ${{ steps.fetch.outputs.critical_failure_count }}
       critical_failures: ${{ steps.fetch.outputs.critical_failures }}
       validation_status: ${{ steps.fetch.outputs.validation_status }}
+      coverage_policy: ${{ steps.fetch.outputs.coverage_policy }}
+      failure_level: ${{ steps.fetch.outputs.failure_level }}
+      market_failures: ${{ steps.fetch.outputs.market_failures }}
       validated_artifact_name: ${{ steps.artifact_name.outputs.validated_input }}
       history_artifact_name: chart-history-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
@@ -70,13 +73,25 @@ jobs:
         with:
           cache-version: 1
 
+      # Read-only. Without it, a failed market is shown as unavailable instead.
+      - name: Load previously accepted charts from the data branch
+        shell: bash
+        run: |
+          mkdir -p staging/previous
+          if ! { git fetch --no-tags --depth=1 origin refs/heads/data:refs/remotes/origin/data &&
+                 git archive refs/remotes/origin/data history | tar -x -C staging/previous; }; then
+            echo "::warning::Previously accepted charts could not be loaded; a failed market would show no chart."
+          fi
+
       - name: Fetch source charts and run critical validation
         id: fetch
         timeout-minutes: 20
+        env:
+          MUSICCHARTS_HISTORY_DIR: staging/previous/history
         run: Rscript scripts/fetch_validate.R staging/input
 
       - name: Upload validated weekly history independently of deployment
-        if: ${{ always() && steps.fetch.outcome == 'success' && steps.fetch.outputs.validation_status == 'pass' }}
+        if: ${{ always() && steps.fetch.outcome == 'success' && (steps.fetch.outputs.validation_status == 'pass' || steps.fetch.outputs.validation_status == 'partial') }}
         uses: actions/upload-artifact@v7
         with:
           name: chart-history-${{ github.run_id }}-${{ github.run_attempt }}
@@ -141,7 +156,7 @@ jobs:
   store_history:
     name: Preserve validated weekly history
     needs: fetch_validate
-    if: ${{ always() && !cancelled() && needs.fetch_validate.outputs.validation_status == 'pass' }}
+    if: ${{ always() && !cancelled() && (needs.fetch_validate.outputs.validation_status == 'pass' || needs.fetch_validate.outputs.validation_status == 'partial') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -158,6 +173,8 @@ jobs:
         working-directory: history-store
         shell: bash
         run: |
+          # The data branch has no scripts, so keep this one before switching.
+          cp scripts/merge_chart_history.py "$RUNNER_TEMP/merge_chart_history.py"
           if git ls-remote --exit-code --heads origin refs/heads/data; then
             git fetch --no-tags origin refs/heads/data:refs/remotes/origin/data
             git checkout -B data refs/remotes/origin/data
@@ -174,7 +191,7 @@ jobs:
           name: ${{ needs.fetch_validate.outputs.history_artifact_name }}
           path: incoming-history
 
-      - name: Commit the first snapshot of this period to data only
+      - name: Commit this period, or only its missing markets, to data only
         working-directory: history-store
         shell: bash
         env:
@@ -183,19 +200,26 @@ jobs:
           [[ "$CHART_PERIOD" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
           test "$(git branch --show-current)" = data
           folder="history/chart_period=$CHART_PERIOD"
-          if [ -d "$folder" ]; then
-            echo "History already exists for $CHART_PERIOD; preserving the first snapshot."
-            exit 0
-          fi
           source_folder="$GITHUB_WORKSPACE/incoming-history/chart_period=$CHART_PERIOD"
           test -s "$source_folder/charts.csv.gz"
           test -s "$source_folder/markets.csv"
-          mkdir -p history
-          cp -R "$source_folder" "$folder"
+          message="Store weekly chart history for $CHART_PERIOD"
+          if [ -d "$folder" ]; then
+            # Stored rows never change; only markets missing from them are added.
+            python3 "$RUNNER_TEMP/merge_chart_history.py" "$folder" "$source_folder"
+            if git diff --quiet -- "$folder"; then
+              echo "History for $CHART_PERIOD is already complete; preserving the first snapshot."
+              exit 0
+            fi
+            message="Add repaired markets to chart history for $CHART_PERIOD"
+          else
+            mkdir -p history
+            cp -R "$source_folder" "$folder"
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -- "$folder"
-          git commit -m "Store weekly chart history for $CHART_PERIOD"
+          git commit -m "$message"
           # This cannot retrigger this workflow: push only watches main, and
           # pushes authenticated with GITHUB_TOKEN do not trigger new push runs.
           git push origin HEAD:refs/heads/data
@@ -433,6 +457,7 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_*.py'
           Rscript tests/test_fetch_charts.R
           Rscript tests/test_source_failures.R
+          Rscript tests/test_partial_publication.R
           Rscript tests/test_generated_site.R
 
       - name: Run local HTTP smoke test
@@ -448,7 +473,7 @@ jobs:
           done
           test -s /tmp/musiccharts-index.html
           curl --fail --silent --show-error http://127.0.0.1:8765/deployment-manifest.json >/tmp/musiccharts-manifest.json
-          python3 -c 'import json; data=json.load(open("/tmp/musiccharts-manifest.json")); assert data["validation"]["status"] == "pass"'
+          python3 -c 'import json; data=json.load(open("/tmp/musiccharts-manifest.json")); assert data["validation"]["status"] in ("pass", "partial")'
 
   deploy:
     name: Deploy GitHub Pages
@@ -537,6 +562,9 @@ jobs:
           CRITICAL_FAILURE_COUNT: ${{ needs.fetch_validate.outputs.critical_failure_count }}
           CRITICAL_FAILURES: ${{ needs.fetch_validate.outputs.critical_failures }}
           VALIDATION_STATUS: ${{ needs.fetch_validate.outputs.validation_status }}
+          COVERAGE_POLICY: ${{ needs.fetch_validate.outputs.coverage_policy }}
+          FAILURE_LEVEL: ${{ needs.fetch_validate.outputs.failure_level }}
+          MARKET_FAILURES: ${{ needs.fetch_validate.outputs.market_failures }}
           SITE_BYTES: ${{ needs.render_candidate.outputs.site_bytes }}
           INDEX_BYTES: ${{ needs.render_candidate.outputs.index_bytes }}
           FILE_COUNT: ${{ needs.render_candidate.outputs.file_count }}

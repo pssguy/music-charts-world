@@ -55,16 +55,18 @@ if (site_bytes > 100 * 1024^2) {
 }
 
 manifest <- list(
-  schema_version = "1.1",
+  schema_version = "1.2",
   chart_period = as.character(chart_run$chart_period),
   fetched_at = chart_run$fetched_at,
   source_url = chart_run$source_url,
   coverage_policy = chart_run$coverage_policy,
-  configured_markets = unname(chart_run$configured_markets),
-  successful_markets = unname(chart_run$successful_markets),
-  failed_markets = unname(chart_run$failed_markets),
-  unavailable_markets = unname(chart_run$unavailable_markets),
-  excluded_markets = unname(chart_run$excluded_markets),
+  # as.list keeps a single market code a JSON array.
+  configured_markets = as.list(unname(chart_run$configured_markets)),
+  successful_markets = as.list(unname(chart_run$successful_markets)),
+  failed_markets = as.list(unname(chart_run$failed_markets)),
+  unavailable_markets = as.list(unname(chart_run$unavailable_markets)),
+  excluded_markets = as.list(unname(chart_run$excluded_markets)),
+  market_failures = validation_report$market_failures,
   market_statuses = validation_report$market_statuses,
   worldwide_row_count = chart_run$worldwide_row_count,
   site_bytes = site_bytes,

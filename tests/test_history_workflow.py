@@ -51,6 +51,22 @@ class WeeklyHistoryWorkflowTests(unittest.TestCase):
         self.assertIn('test -s "$source_folder/charts.csv.gz"', self.store)
         self.assertIn('test -s "$source_folder/markets.csv"', self.store)
 
+    def test_existing_period_only_gains_missing_markets(self):
+        copy = self.store.index('cp scripts/merge_chart_history.py "$RUNNER_TEMP/')
+        self.assertLess(copy, self.store.index("git checkout -B data"))
+        merge = self.store.index('python3 "$RUNNER_TEMP/merge_chart_history.py" "$folder" "$source_folder"')
+        self.assertLess(self.store.index('if [ -d "$folder" ]; then'), merge)
+        self.assertLess(merge, self.store.index('git diff --quiet -- "$folder"'))
+
+    def test_partial_runs_are_stored(self):
+        self.assertIn("needs.fetch_validate.outputs.validation_status == 'partial'", self.store)
+        self.assertIn("steps.fetch.outputs.validation_status == 'partial'", self.fetch)
+
+    def test_previous_charts_are_loaded_before_the_fetch(self):
+        self.assertLess(self.fetch.index("git archive refs/remotes/origin/data history"),
+                        self.fetch.index("Rscript scripts/fetch_validate.R"))
+        self.assertIn("MUSICCHARTS_HISTORY_DIR: staging/previous/history", self.fetch)
+
 
 if __name__ == "__main__":
     unittest.main()

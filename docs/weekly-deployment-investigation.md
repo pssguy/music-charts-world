@@ -44,7 +44,32 @@ None of these ten recent fetch failures reports a national outage, parse failure
 or integrity violation. Those failure categories are now tested defensively;
 they are not claimed as observed causes of these runs.
 
-## Approved publication policy: `india-stale-only-v1`
+## Current publication policy: `partial-coverage-v1` (December 2026)
+
+This replaces the all-or-nothing coverage rule described in the next section.
+The India exception in that section still applies. Where the two differ, this
+section is current. No per-market validation rule changed.
+
+| Failed markets | Published | Run |
+|---|---|---|
+| 0 | Yes | Green, `pass` |
+| 1–3 | Yes | Green, `partial`, one `::warning::` annotation per market |
+| 4–10 | Yes | Red after deployment, `partial` |
+| 11 or more, or GLOBAL | No | Red, `fail` |
+
+- The thresholds are in `PUBLICATION_POLICY` at the top of `R/fetch_charts.R`.
+  Valid but old India is not counted; any other India failure is.
+- A failed market contributes no rows to calculations, rankings or stored history.
+  The site shows its newest chart from the `data` branch that still passes
+  validation, marked stale with its date. Without one, the market is unavailable.
+- Failures appear in the job summary, `publication-decision.json`, the validation
+  report and the public manifest. Duplicate-track errors name the ID, title and ranks.
+- A week that is already live is republished (`repaired-markets`) only when every
+  live market is still current and at least one more has become current.
+- Stored history rows never change. A later run of the same week only adds markets
+  that were missing from it.
+
+## Previous publication policy: `india-stale-only-v1`
 
 The user explicitly selected publication of the 54 current markets with India
 visibly unavailable, excluded from calculations and rankings, and automatically

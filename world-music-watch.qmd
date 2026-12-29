@@ -120,7 +120,7 @@ if (nzchar(validated_run_path)) {
     stop("Validated chart snapshot does not exist: ", validated_run_path)
   }
   chart_run <- readRDS(validated_run_path)
-  if (!identical(chart_run$validation_status, "pass")) {
+  if (!chart_run$validation_status %in% c("pass", "partial")) {
     stop("The supplied chart snapshot did not pass critical validation.")
   }
   if (!identical(toupper(country_codes), chart_run$configured_markets)) {
@@ -133,6 +133,10 @@ if (nzchar(validated_run_path)) {
 # view; the validated run retains the full published chart for weekly history.
 charts <- chart_run$charts |> filter(rank <= CHART_VALIDATION$displayed_depth)
 charts_global <- chart_run$charts_global |> filter(rank <= CHART_VALIDATION$displayed_depth)
+# Last accepted charts of failed markets: shown and dated, never calculated with.
+stale_periods <- chart_run$stale_periods
+stale_charts <- chart_run$stale_charts
+if (nrow(stale_charts)) stale_charts <- stale_charts |> filter(rank <= CHART_VALIDATION$displayed_depth)
 chart_period <- chart_run$chart_period
 fetch_timestamp <- chart_run$fetched_at
 coverage <- chart_run$coverage
@@ -185,14 +189,32 @@ country_info <- tibble::tribble(
 )
 
 n_countries_tracked <- n_distinct(charts$country_code)
-coverage_notice <- if ("IN" %in% chart_run$unavailable_markets) {
-  sprintf(paste0("Reduced coverage: %d of %d national markets. India is unavailable for the chart period %s; ",
-                 "its source still shows %s. India is excluded from every comparison, calculation, and ranking. ",
-                 "No stale chart is reused. It returns automatically once its weekly source is current and valid."),
-          coverage$successful_markets, coverage$configured_markets, chart_period,
-          chart_run$results$IN$chart_period)
-} else {
+market_names <- function(codes) country_info$country[match(codes, country_info$country_code)]
+display_date <- function(period) {
+  period <- as.Date(period)
+  paste(as.integer(format(period, "%d")), format(period, "%B %Y"))
+}
+failed_without_chart <- setdiff(chart_run$affected_markets, names(stale_periods))
+coverage_notice <- if (coverage$successful_markets == coverage$configured_markets) {
   sprintf("Coverage: all %d configured national markets are current and validated.", coverage$configured_markets)
+} else {
+  paste(c(
+    sprintf("Reduced coverage: %d of %d national markets.", coverage$successful_markets, coverage$configured_markets),
+    if ("IN" %in% chart_run$excluded_markets) sprintf(
+      paste0("India is unavailable for the chart period %s; its source still shows %s. ",
+             "India is excluded from every comparison, calculation, and ranking. ",
+             "It returns automatically once its weekly source is current and valid."),
+      chart_period, chart_run$results$IN$chart_period),
+    if (length(stale_periods)) paste0(
+      "Stale charts: ",
+      paste(sprintf("%s (week ending %s)", market_names(names(stale_periods)), display_date(stale_periods)),
+            collapse = ", "),
+      ". This week's data did not pass validation, so the last accepted chart is shown instead. ",
+      "Stale charts are excluded from every comparison, calculation, and ranking."),
+    if (length(failed_without_chart)) paste0(
+      "Unavailable: ", paste(market_names(failed_without_chart), collapse = ", "),
+      ". This week's data did not pass validation and no earlier accepted chart is stored.")
+  ), collapse = " ")
 }
 
 charts <- charts |> left_join(country_info, by = "country_code")
@@ -267,7 +289,7 @@ MusicCharts.world is an independent weekly exploration of how Spotify charts ove
 ::: {.section-intro}
 Click any country on the map &mdash; or pick from the dropdown &mdash; to see its top 50. Choose a track to play it. Use **Play All** to listen through the full chart in order, or **Shuffle** to randomise.
 
-Coverage for this issue: `r coverage$successful_markets` of `r coverage$configured_markets` configured markets loaded; `r coverage$unavailable_markets` unavailable for this period; `r coverage$failed_markets` failed. Unavailable markets have no chart rows and are excluded from the map and rankings.
+Coverage for this issue: `r coverage$successful_markets` of `r coverage$configured_markets` configured markets loaded; `r coverage$unavailable_markets` unavailable for this period; `r coverage$failed_markets` failed validation. Unavailable and failed markets are excluded from the map and rankings; a failed market's last accepted chart stays in the dropdown, marked stale with its date.
 :::
 
 ```{r world-map}
@@ -315,16 +337,27 @@ Map summary: `r most_distinctive$country` has the highest distinctiveness score 
 ```{r charts-panels}
 #| results: asis
 
+display_charts <- bind_rows(charts, stale_charts)
 selectable <- country_info |>
-  filter(country_code %in% unique(charts$country_code)) |>
+  filter(country_code %in% unique(display_charts$country_code)) |>
   arrange(country)
 
-render_chart_source <- function(country_code, country_name) {
+render_stale_notice <- function(country_code, country_name) {
+  if (!country_code %in% names(stale_periods)) return(NULL)
   sprintf(
-    '<p class="chart-source">Source: <a href="%s">Kworb</a>, Spotify weekly chart for %s, week ending %s</p>\n',
+    '<p class="stale-notice"><strong>Stale chart, week ending %s.</strong> This week\'s chart for %s did not pass validation. This is its last accepted chart.</p>\n',
+    display_date(stale_periods[[country_code]]), escape_chart_text(country_name)
+  )
+}
+
+render_chart_source <- function(country_code, country_name) {
+  stale <- country_code %in% names(stale_periods)
+  sprintf(
+    '<p class="chart-source">Source: <a href="%s">Kworb</a>, Spotify weekly chart for %s, week ending %s%s</p>\n',
     escape_chart_text(kworb_chart_url(country_code), attribute = TRUE),
     escape_chart_text(country_name),
-    escape_chart_text(as.character(chart_period))
+    escape_chart_text(if (stale) stale_periods[[country_code]] else as.character(chart_period)),
+    if (stale) " (stale)" else ""
   )
 }
 
@@ -340,7 +373,7 @@ build_default <- function(cc, name, df) {
 defaults <- list(build_default("GLOBAL", "Worldwide", charts_global))
 for (i in seq_len(nrow(selectable))) {
   cc_i <- selectable$country_code[i]
-  panel_data <- charts |> filter(country_code == cc_i) |> arrange(rank)
+  panel_data <- display_charts |> filter(country_code == cc_i) |> arrange(rank)
   if (nrow(panel_data) > 0) {
     defaults[[length(defaults) + 1]] <-
       build_default(cc_i, selectable$country[i], panel_data)
@@ -367,13 +400,14 @@ queue_tracks <- function(df) {
 
 country_defaults <- setNames(lapply(defaults, function(d) {
   list(trackId = d$trackId, name = d$name, title = d$title, artist = d$artist, flag = d$flag,
+       staleHtml = render_stale_notice(d$cc, d$name),
        sourceHtml = render_chart_source(d$cc, d$name))
 }), vapply(defaults, `[[`, character(1), "cc"))
 
 track_queues <- list(GLOBAL = queue_tracks(charts_global))
 for (i in seq_len(nrow(selectable))) {
   cc_i <- selectable$country_code[i]
-  panel_data <- charts |> filter(country_code == cc_i) |> arrange(rank)
+  panel_data <- display_charts |> filter(country_code == cc_i) |> arrange(rank)
   if (nrow(panel_data) > 0) track_queues[[cc_i]] <- queue_tracks(panel_data)
 }
 
@@ -532,6 +566,9 @@ function ensureCountryPanel(code) {
     list.appendChild(item);
   });
 
+  if (countryDefaults[code].staleHtml) {
+    panel.insertAdjacentHTML("afterbegin", countryDefaults[code].staleHtml);
+  }
   panel.appendChild(list);
   panel.insertAdjacentHTML("beforeend", countryDefaults[code].sourceHtml);
   host.appendChild(panel);
@@ -694,11 +731,13 @@ cat('<label for="country-select">Showing chart for:</label>')
 cat('<select id="country-select" onchange="showCountryPanel(this.value)">')
 cat('<option value="GLOBAL">&mdash; Worldwide &mdash;</option>')
 for (i in seq_len(nrow(selectable))) {
-  cat(sprintf('<option value="%s">%s</option>',
-              selectable$country_code[i],
-              htmlEscape(selectable$country[i])))
+  code <- selectable$country_code[i]
+  cat(sprintf('<option value="%s">%s%s</option>', code, htmlEscape(selectable$country[i]),
+              if (code %in% names(stale_periods)) {
+                paste0(" &mdash; stale, week ending ", display_date(stale_periods[[code]]))
+              } else ""))
 }
-for (code in chart_run$unavailable_markets) {
+for (code in setdiff(chart_run$configured_markets, selectable$country_code)) {
   name <- country_info$country[match(code, country_info$country_code)]
   cat(sprintf('<option value="%s" disabled>%s &mdash; unavailable for %s</option>',
               code, htmlEscape(name), chart_period))
@@ -924,7 +963,9 @@ This issue uses the verified weekly chart period ending `r format(chart_period, 
 
 `r if (length(chart_run$unavailable_markets) == 0) "No configured markets were unavailable from the upstream source for this issue." else paste("Unavailable markets:", paste(country_info$country[match(chart_run$unavailable_markets, country_info$country_code)], collapse = ", "), ".")`
 
-The fetch completed at `r fetch_timestamp`. The worldwide chart and 54 national markets are required to validate for the same current period. India is checked every run: if its chart is valid but stale, India is visibly unavailable for this period and excluded from all calculations and rankings. It is restored automatically when current and valid. This named exception does not allow failures in other markets or invalid data in India. No older chart is reused.
+`r if (length(chart_run$affected_markets) == 0) "No configured markets failed validation for this issue." else paste0("Markets that failed validation: ", paste(market_names(chart_run$affected_markets), collapse = ", "), ".")`
+
+The fetch completed at `r fetch_timestamp`. The worldwide chart must validate, and every chart used in a comparison must cover the same current period. If a national market fails validation, its last accepted chart is shown with its own date and marked stale, or the market is unavailable if there is none. Nothing is published when too many markets fail at once. India is checked every run: if its chart is valid but old, India is unavailable for this period. Stale and unavailable markets are excluded from all calculations and rankings, and return automatically when current and valid.
 
 **Publication metadata.** Chart period: `r as.character(chart_period)`. Data fetched at: `r fetch_timestamp`. Site deployed at: [pending deployment]{#site-deployed-at}. Git commit: `r git_commit`. GitHub Actions run: `r if (github_run_url == "local") github_run_id else paste0("[", github_run_id, "](", github_run_url, ")")`.
 

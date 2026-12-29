@@ -116,7 +116,8 @@ assert_no_match(
 
 if (!is.null(chart_run)) {
   source("R/fetch_charts.R")
-  stopifnot(identical(chart_run$validation_status, "pass"))
+  stopifnot(chart_run$validation_status %in% c("pass", "partial"))
+  stale_periods <- chart_run$stale_periods
   configured_count <- length(chart_run$configured_markets)
   successful_count <- length(chart_run$successful_markets)
   unavailable_count <- length(chart_run$unavailable_markets)
@@ -131,7 +132,8 @@ if (!is.null(chart_run)) {
     format(as.Date(chart_run$chart_period), "%Y")
   )
   stopifnot(grepl(paste0("Chart week ending ", expected_display_period), body_text, fixed = TRUE))
-  stopifnot(length(chart_run$failed_markets) == 0L)
+  stopifnot(length(chart_run$affected_markets) < PUBLICATION_POLICY$block_publication_from_failed_markets,
+            identical(chart_run$validation_status == "partial", length(chart_run$affected_markets) > 0L))
   stopifnot(grepl(
     sprintf("Coverage for this issue: %d of %d configured markets loaded; %d unavailable",
             successful_count, configured_count, unavailable_count),
@@ -146,7 +148,9 @@ if (!is.null(chart_run)) {
 } else {
   configured_count <- as.integer(Sys.getenv("MUSICCHARTS_EXPECTED_MARKETS", unset = "3"))
   successful_count <- configured_count
+  stale_periods <- character()
 }
+selectable_count <- successful_count + length(stale_periods)
 
 track_buttons <- html_elements(page, "button.track-row")
 stopifnot(length(track_buttons) == 50L)
@@ -159,7 +163,7 @@ stopifnot(length(html_elements(page, "iframe:not([title])")) == 0L)
 queue_json <- html_text(html_element(page, "#track-queues-data"))
 stopifnot(nzchar(queue_json))
 track_queues <- fromJSON(queue_json, simplifyVector = FALSE)
-stopifnot(length(track_queues) == successful_count + 1L)
+stopifnot(length(track_queues) == selectable_count + 1L)
 stopifnot(all(vapply(track_queues, length, integer(1)) == 50L))
 stopifnot(all(vapply(
   unlist(track_queues, recursive = FALSE),
@@ -171,20 +175,42 @@ options <- html_elements(page, "#country-select option")
 enabled_options <- html_elements(page, "#country-select option:not([disabled])")
 panels <- html_elements(page, ".country-panel")
 stopifnot(length(options) == configured_count + 1L)
-stopifnot(length(enabled_options) == successful_count + 1L)
+stopifnot(length(enabled_options) == selectable_count + 1L)
 stopifnot(length(panels) == 1L)
 if (!is.null(chart_run)) {
-  stopifnot(setequal(html_attr(enabled_options, "value"), c("GLOBAL", chart_run$successful_markets)))
-  stopifnot(setequal(names(track_queues), c("GLOBAL", chart_run$successful_markets)))
-  if ("IN" %in% chart_run$unavailable_markets) {
+  stopifnot(setequal(html_attr(enabled_options, "value"), c("GLOBAL", chart_run$successful_markets, names(stale_periods))))
+  stopifnot(setequal(names(track_queues), c("GLOBAL", chart_run$successful_markets, names(stale_periods))))
+
+  # Failed markets never reach the analytical data, and a chart shown in their
+  # place carries its own date in the dropdown, notices and source line.
+  stopifnot(!any(chart_run$affected_markets %in% chart_run$charts$country_code))
+  widgets <- lapply(html_text(html_elements(page, 'script[type="application/json"][data-for]')),
+                    fromJSON, simplifyVector = FALSE)
+  traces <- unlist(lapply(widgets, function(widget) widget$x$data), recursive = FALSE)
+  for (trace in Filter(function(trace) isTRUE(trace$type %in% c("choropleth", "heatmap")), traces)) {
+    stopifnot(length(if (trace$type == "heatmap") trace$x else trace$locations) == successful_count)
+  }
+  defaults <- fromJSON(html_text(html_element(page, "#country-defaults-data")), simplifyVector = FALSE)
+  for (code in names(stale_periods)) {
+    period <- as.Date(stale_periods[[code]])
+    label <- paste0("week ending ", as.integer(format(period, "%d")), format(period, " %B %Y"))
+    option <- html_text2(html_elements(page, sprintf('#country-select option[value="%s"]', code)))
+    notices <- html_text2(html_elements(page, ".coverage-notice"))
+    first <- chart_run$stale_charts[chart_run$stale_charts$country_code == code & chart_run$stale_charts$rank == 1L, ]
+    stopifnot(grepl(paste("stale,", label), option, fixed = TRUE),
+              length(notices) == 2L, all(grepl(label, notices, fixed = TRUE)),
+              grepl(label, defaults[[code]]$staleHtml, fixed = TRUE),
+              grepl(paste(stale_periods[[code]], "(stale)"), defaults[[code]]$sourceHtml, fixed = TRUE),
+              identical(track_queues[[code]][[1]]$trackId, first$track_id))
+  }
+  stopifnot(all(vapply(defaults[setdiff(names(defaults), names(stale_periods))],
+                       function(x) is.null(x$staleHtml), logical(1))))
+  if ("IN" %in% chart_run$excluded_markets) {
     stopifnot(!"IN" %in% names(track_queues), !"IN" %in% chart_run$charts$country_code,
               nrow(chart_run$results$IN$data) == 0L,
               length(html_elements(page, '#country-select option[value="IN"][disabled]')) == 1L,
               all(grepl("India is unavailable", html_text2(html_elements(page, ".coverage-notice")), fixed = TRUE)),
               grepl("India is excluded from every comparison, calculation, and ranking", body_text, fixed = TRUE))
-    widgets <- lapply(html_text(html_elements(page, 'script[type="application/json"][data-for]')),
-                      fromJSON, simplifyVector = FALSE)
-    traces <- unlist(lapply(widgets, function(widget) widget$x$data), recursive = FALSE)
     maps <- Filter(function(trace) identical(trace$type, "choropleth"), traces)
     heatmaps <- Filter(function(trace) identical(trace$type, "heatmap"), traces)
     stopifnot(length(maps) == 1L, length(heatmaps) == 1L,
@@ -221,7 +247,11 @@ manifest_required <- c(
   "run_id", "run_attempt", "run_url", "rendered_at", "deployed_at"
 )
 stopifnot(all(manifest_required %in% names(manifest)))
-stopifnot(identical(manifest$validation$status, "pass"))
+stopifnot(manifest$validation$status %in% c("pass", "partial"))
+if (!is.null(chart_run)) {
+  stopifnot(identical(manifest$validation$status, chart_run$validation_status),
+            setequal(vapply(manifest$market_failures, `[[`, character(1), "code"), chart_run$affected_markets))
+}
 stopifnot(!any(c("charts", "tracks", "chart_rows") %in% names(manifest)))
 assert_no_match(
   jsonlite::toJSON(manifest, auto_unbox = TRUE, null = "null"),

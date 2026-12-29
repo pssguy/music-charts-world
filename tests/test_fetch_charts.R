@@ -76,6 +76,8 @@ duplicate_validation <- validate_chart(
 stopifnot(!duplicate_validation$valid)
 stopifnot(any(grepl("Duplicate ranks", duplicate_validation$errors, fixed = TRUE)))
 stopifnot(any(grepl("Duplicate track IDs", duplicate_validation$errors, fixed = TRUE)))
+stopifnot(any(grepl('1234567890123456789012 "Track One" / "Duplicate" at ranks 1 and 1',
+                    duplicate_validation$errors, fixed = TRUE)))
 
 # Run-level validation must return a report before it raises, so CI can publish
 # useful failure diagnostics while still blocking the render job.
@@ -96,7 +98,8 @@ fetch_kworb_country <- function(country_code, top_n, pause_seconds = 0, ...) {
   )
 }
 failed_run <- fetch_chart_run(c("us", "ca", "gb"), top_n = 1L, pause_seconds = 0, fail_on_error = FALSE)
-stopifnot(identical(failed_run$validation_status, "fail"))
+stopifnot(identical(failed_run$validation_status, "partial"), identical(failed_run$failure_level, "warn"),
+          setequal(failed_run$affected_markets, c("CA", "GB")))
 stopifnot(identical(failed_run$failed_markets, "CA"))
 stopifnot(identical(failed_run$unavailable_markets, "GB"))
 stopifnot(length(failed_run$critical_failures) == 3L)

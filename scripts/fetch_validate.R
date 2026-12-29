@@ -4,7 +4,7 @@ library(jsonlite)
 source("R/fetch_charts.R")
 source("R/validation_report.R")
 
-fetch_validate_main <- function(output_dir) {
+fetch_validate_main <- function(output_dir, history_dir = Sys.getenv("MUSICCHARTS_HISTORY_DIR")) {
   dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
   # A previous snapshot can never survive a failed new fetch. Preserve the
   # bootstrap diagnostics installed before R setup, until the first checkpoint.
@@ -45,9 +45,11 @@ fetch_validate_main <- function(output_dir) {
     chart_run <- last_run
     chart_run$complete <- FALSE
     chart_run$validation_status <- "fail"
+    chart_run$failure_level <- "block"
     chart_run$critical_failures <- c(chart_run$critical_failures,
       paste0("Unexpected fetch/validation failure: ", unexpected_error))
   }
+  chart_run <- attach_previous_charts(chart_run, history_dir)
   write_validation_report(chart_run, output_dir)
   coverage <- as.list(chart_run$coverage[1, , drop = TRUE])
 
@@ -68,7 +70,12 @@ fetch_validate_main <- function(output_dir) {
   write_output("critical_failure_count", length(chart_run$critical_failures))
   write_output("critical_failures", paste(chart_run$critical_failures, collapse = " | "))
 
-  if (chart_run$validation_status != "pass") {
+  write_output("coverage_policy", chart_run$coverage_policy)
+  write_output("failure_level", chart_run$failure_level)
+  write_output("market_failures", as.character(jsonlite::toJSON(
+    market_failures(chart_run), auto_unbox = TRUE, null = "null", na = "null")))
+
+  if (!chart_run$validation_status %in% c("pass", "partial")) {
     write_output("validation_status", "fail")
     message(paste(chart_run$critical_failures, collapse = "\n"))
     return(1L)
@@ -76,10 +83,12 @@ fetch_validate_main <- function(output_dir) {
 
   saveRDS(chart_run, file.path(output_dir, "chart-run.rds"), compress = "xz")
   write_chart_history(chart_run, file.path(output_dir, "history"))
-  write_output("validation_status", "pass")
-  cat(sprintf("Validation passed under india-stale-only-v1: %d/%d current markets; unavailable: %s.\n",
-              coverage$successful_markets, coverage$configured_markets,
+  write_output("validation_status", chart_run$validation_status)
+  cat(sprintf("Validation result: %s; %d/%d current markets; failed: %s; unavailable: %s.\n",
+              chart_run$validation_status, coverage$successful_markets, coverage$configured_markets,
+              paste(chart_run$failed_markets, collapse = ", "),
               paste(chart_run$unavailable_markets, collapse = ", ")))
+  if (length(chart_run$critical_failures)) message(paste(chart_run$critical_failures, collapse = "\n"))
   0L
 }
 

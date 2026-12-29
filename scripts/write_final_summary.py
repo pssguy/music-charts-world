@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
+import json
 import os
+import sys
 from datetime import date, datetime, timezone
 
 
@@ -14,6 +16,34 @@ def period_label(raw: str) -> str:
     except ValueError:
         return raw
     return f"Chart week ending {period.strftime('%B')} {period.day}, {period.year} ({raw})"
+
+
+def annotate(level: str, message: str) -> None:
+    """Show a message on the GitHub run page."""
+    escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::{level}::{escaped}")
+
+
+def table_cell(raw: object) -> str:
+    return str(raw).replace("|", "&#124;").replace("\r", " ").replace("\n", " ")
+
+
+try:
+    market_failures = json.loads(value("MARKET_FAILURES", "[]"))
+except ValueError:
+    market_failures = []
+failure_level = value("FAILURE_LEVEL", "unknown")
+deployed = value("DEPLOY_RESULT", "not run") == "success"
+
+
+def shown_instead(item: dict) -> str:
+    period = item.get("shown_chart_period")
+    if not deployed:
+        return "nothing was deployed by this run, so the live site is unchanged" + (
+            f" (previous accepted chart: week ending {period})" if period else "")
+    if period:
+        return f"the site shows its previous accepted chart, week ending {period}, marked stale"
+    return "no previous accepted chart exists, so the site shows it as unavailable"
 
 
 stages = {
@@ -48,6 +78,8 @@ elif publication_status == "older-than-live":
     outcome = "Older-than-live chart blocked publication"
 elif publication_status == "unexpected-source-period":
     outcome = "Unexpected source period blocked publication"
+elif stages["Deploy"] == "success" and market_failures:
+    outcome = f"Deployment completed with {len(market_failures)} failed market(s)"
 elif stages["Deploy"] == "success":
     if candidate_renderer == "fallback":
         outcome = "Deployment completed after fresh-runner render recovery"
@@ -77,7 +109,8 @@ lines = [
     "",
     "## Source validation",
     "",
-    "- Coverage policy (india-stale-only-v1): GLOBAL and all other 54 markets are required. Only structurally valid stale India may be unavailable; it contributes no data to calculations or rankings and returns automatically when current and valid.",
+    f"- Coverage policy: {value('COVERAGE_POLICY')}",
+    f"- Market failure level: {failure_level}",
     "- Per-market periods, source URLs, attempts and errors: see the Fetch job summary and validation-report artifact (retained 30 days).",
     f"- Data fetched at: {value('FETCHED_AT')}",
     f"- Configured markets: {value('CONFIGURED_COUNT')}",
@@ -92,6 +125,15 @@ lines = [
     f"- Failed validation rules: {value('CRITICAL_FAILURES', 'none')}",
     f"- Structural validation: {value('VALIDATION_STATUS')}",
     "",
+    *([
+        "## Failed markets",
+        "",
+        "| Market | Failure | Result on the site |",
+        "|---|---|---|",
+        *[f"| {item['code']} | {table_cell(item['failure_type'])}: {table_cell('; '.join(item['errors']))} "
+          f"| {table_cell(shown_instead(item))} |" for item in market_failures],
+        "",
+    ] if market_failures else []),
     "## Gates",
     "",
     "| Stage | Result |",
@@ -152,3 +194,15 @@ if summary_path:
         handle.write(summary)
 else:
     print(summary, end="")
+
+if failure_level == "warn":
+    for item in market_failures:
+        annotate("warning", f"{item['code']} failed validation ({'; '.join(item['errors'])}); {shown_instead(item)}.")
+elif failure_level in {"red", "block"} and market_failures:
+    details = "; ".join(f"{item['code']}: {shown_instead(item)}" for item in market_failures)
+    annotate("error", f"{len(market_failures)} source(s) failed validation. {details}.")
+
+# Runs after deployment, so the passing markets are already published. A blocked
+# run is already red because the fetch job failed.
+if failure_level == "red":
+    sys.exit(1)

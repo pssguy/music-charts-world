@@ -19,9 +19,51 @@ CHART_VALIDATION <- list(
   period_refresh_wait_seconds = 15
 )
 
-# Explicit exception approved for the frozen India source. All other configured
-# markets remain mandatory; this is not a generic percentage threshold.
-CHART_COVERAGE_POLICY <- "india-stale-only-v1: require GLOBAL and all other 54 markets; exclude only structurally valid stale IN; no stale rows; restore IN automatically when current"
+# PUBLICATION THRESHOLDS: change them here only. Nothing else hard-codes them.
+# These decide what happens after a market fails; they never decide whether a
+# market passes. validate_chart() and the chart-period checks do that.
+PUBLICATION_POLICY <- list(
+  # A few failures are normal source noise (for example Kworb listing one song
+  # twice in a chart). Below this number the run stays green with a warning.
+  # From this number up, the passing markets are still published, but the run
+  # finishes red so that someone looks at it.
+  red_run_from_failed_markets = 4L,
+
+  # 11 of 55 markets is a fifth of the site. That many failures at once points to
+  # a changed or broken source rather than bad individual charts, and overlap,
+  # distinctiveness and "biggest gainers" would no longer represent the world.
+  # From this number up, nothing is published and the live site stays as it is.
+  block_publication_from_failed_markets = 11L,
+
+  # The worldwide chart supplies the week that every market is compared with. If
+  # it fails, no market can be confirmed as current, so nothing is published.
+  # FALSE is refused below: publishing without a verified week is not supported.
+  worldwide_failure_blocks = TRUE
+)
+stopifnot(
+  isTRUE(PUBLICATION_POLICY$worldwide_failure_blocks),
+  PUBLICATION_POLICY$red_run_from_failed_markets >= 1L,
+  PUBLICATION_POLICY$block_publication_from_failed_markets >=
+    PUBLICATION_POLICY$red_run_from_failed_markets
+)
+
+# India's source is frozen, so a structurally valid but old India chart is left
+# out without counting as a failure. Any other India problem counts normally.
+CHART_COVERAGE_POLICY <- sprintf(paste0(
+  "partial-coverage-v1 (includes india-stale-only-v1): GLOBAL must pass. Markets that fail are left out of ",
+  "all calculations and show their last accepted chart, marked stale. %d or more failed markets turn the run ",
+  "red after publishing; %d or more block publication. Structurally valid stale IN is unavailable and not ",
+  "counted as a failure."),
+  PUBLICATION_POLICY$red_run_from_failed_markets,
+  PUBLICATION_POLICY$block_publication_from_failed_markets)
+
+# none: all required markets passed; warn: publish, green; red: publish, then
+# fail the run; block: publish nothing.
+classify_failure_level <- function(failed_count, worldwide_passed, policy = PUBLICATION_POLICY) {
+  if (!worldwide_passed || failed_count >= policy$block_publication_from_failed_markets) return("block")
+  if (failed_count >= policy$red_run_from_failed_markets) return("red")
+  if (failed_count > 0L) "warn" else "none"
+}
 
 # Escape source-provided display text for raw HTML emitted through Quarto.
 # Dollar signs are valid chart content, but Pandoc can otherwise interpret
@@ -180,6 +222,16 @@ parse_kworb_row <- function(row, country_code, source_url, chart_period,
   )
 }
 
+# Name each repeated track so the cause is clear without the source page.
+describe_duplicate_tracks <- function(displayed) {
+  ids <- unique(displayed$track_id[duplicated(displayed$track_id)])
+  paste(vapply(ids, function(id) {
+    rows <- displayed[displayed$track_id %in% id, , drop = FALSE]
+    sprintf('%s "%s" at ranks %s', id, paste(unique(rows$title), collapse = '" / "'),
+            paste(sort(rows$rank), collapse = " and "))
+  }, character(1)), collapse = "; ")
+}
+
 validate_chart <- function(data, raw_row_count, parse_failure_count,
                            top_n = CHART_VALIDATION$displayed_depth) {
   errors <- character()
@@ -207,7 +259,8 @@ validate_chart <- function(data, raw_row_count, parse_failure_count,
     )
   }
   if (anyDuplicated(displayed$track_id)) {
-    errors <- c(errors, "Duplicate track IDs occur within the displayed chart.")
+    errors <- c(errors, paste0("Duplicate track IDs occur within the displayed chart: ",
+                               describe_duplicate_tracks(displayed), "."))
   }
   if (any(is.na(displayed$track_id) | !str_detect(displayed$track_id, CHART_VALIDATION$track_id_pattern))) {
     errors <- c(errors, "One or more displayed track IDs are missing or invalid.")
@@ -461,9 +514,15 @@ summarize_chart_run <- function(global, results, country_codes, complete = TRUE)
   }
   if (!complete || length(successful) + length(excluded) != length(country_codes)) {
     critical_failures <- c(critical_failures, sprintf(
-      "Required coverage not met: %d/%d national markets current. Only structurally valid stale India may be excluded.",
+      "Reduced coverage: %d/%d national markets current.",
       length(successful), length(country_codes)))
   }
+
+  # HTTP 404/410 is reported as "unavailable" but is a failure all the same;
+  # only the named India exception is not counted.
+  affected <- names(results)[names(results) %in% c(failed, blocking_unavailable)]
+  failure_level <- classify_failure_level(length(affected), global$status == "success")
+  if (!complete || !length(successful)) failure_level <- "block"
 
   warnings <- c(
     unlist(lapply(c(list(GLOBAL = global), results), `[[`, "warnings"), use.names = FALSE),
@@ -496,6 +555,11 @@ summarize_chart_run <- function(global, results, country_codes, complete = TRUE)
     complete = complete,
     coverage_policy = CHART_COVERAGE_POLICY,
     excluded_markets = excluded,
+    affected_markets = affected,
+    failure_level = failure_level,
+    # Filled by attach_previous_charts(); never mixed into `charts`.
+    stale_charts = tibble(),
+    stale_periods = character(),
     charts_global = global$data,
     charts = bind_rows(lapply(results[successful], `[[`, "data")),
     results = results,
@@ -507,7 +571,8 @@ summarize_chart_run <- function(global, results, country_codes, complete = TRUE)
     worldwide_row_count = nrow(global$data),
     warnings = warnings,
     critical_failures = critical_failures,
-    validation_status = if (length(critical_failures) == 0L) "pass" else "fail"
+    # "partial" is never reported as "pass": every consumer opts in to it.
+    validation_status = if (failure_level == "block") "fail" else if (failure_level == "none") "pass" else "partial"
   )
 
   run
@@ -519,8 +584,47 @@ market_failure_detail <- function(result) {
           result$source_url, result$attempts, paste(result$errors, collapse = "; "))
 }
 
+# Newest accepted chart for one market, no later than `period`. It must pass the
+# same validation as a live chart; older weeks are tried if a file is unusable.
+read_previous_chart <- function(country_code, period, history_dir) {
+  folders <- basename(list.dirs(history_dir, recursive = FALSE))
+  weeks <- str_match(folders, "^chart_period=(\\d{4}-\\d{2}-\\d{2})$")[, 2]
+  weeks <- sort(weeks[!is.na(weeks) & weeks <= as.character(period)], decreasing = TRUE)
+  for (week in weeks) {
+    chart <- tryCatch({
+      data <- read.csv(gzfile(file.path(history_dir, paste0("chart_period=", week), "charts.csv.gz")),
+                       colClasses = "character", na.strings = "", encoding = "UTF-8")
+      data <- as_tibble(data[data$country_code %in% country_code & data$chart_period %in% week, ])
+      integers <- c("rank", "weeks", "peak", "peak_count")
+      numbers <- c("streams", "streams_change", "total_streams")
+      data[integers] <- lapply(data[integers], as.integer)
+      data[numbers] <- lapply(data[numbers], as.numeric)
+      data$chart_period <- as.Date(data$chart_period)
+      data$track_url <- paste0("https://open.spotify.com/track/", data$track_id)
+      data$source_url <- rep(kworb_chart_url(country_code), nrow(data))
+      if (validate_chart(data, nrow(data), 0L)$valid) arrange(data, rank) else NULL
+    }, error = function(e) {
+      message("Skipping stored ", country_code, " chart for ", week, ": ", conditionMessage(e))
+      NULL
+    })
+    if (!is.null(chart)) return(chart)
+  }
+  NULL
+}
+
+# Give each failed market its last accepted chart, for display only.
+attach_previous_charts <- function(run, history_dir) {
+  if (!identical(run$validation_status, "partial") || !nzchar(history_dir) || !dir.exists(history_dir)) return(run)
+  previous <- lapply(setNames(nm = run$affected_markets), read_previous_chart,
+                     period = run$chart_period, history_dir = history_dir)
+  previous <- Filter(Negate(is.null), previous)
+  run$stale_charts <- bind_rows(previous)
+  run$stale_periods <- vapply(previous, function(x) as.character(x$chart_period[[1]]), character(1))
+  run
+}
+
 write_chart_history <- function(run, history_dir = "history") {
-  if (!identical(run$validation_status, "pass") || !isTRUE(run$complete) ||
+  if (!run$validation_status %in% c("pass", "partial") || !isTRUE(run$complete) ||
       !identical(run$global_result$status, "success") ||
       length(run$chart_period) != 1L || is.na(run$chart_period)) {
     stop("Only a complete, validated chart run can be stored in history.")
