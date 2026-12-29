@@ -160,7 +160,9 @@ h3 {
   background-repeat: no-repeat;
   background-position: right 6px center;
   flex: 1;
-  max-width: 320px;
+  /* Room for "stale, week ending <date>". */
+  min-width: 0;
+  max-width: 540px;
 }
 .country-selector-wrap select:focus { outline: none; border-bottom-color: var(--rust); }
 @media (max-width: 560px) {
@@ -333,4 +335,11 @@ h3 {
   color: #3c2a20;
   padding: 0.8rem 1rem;
   margin: 1rem 0;
+}
+.stale-notice {
+  border-left: 4px solid #8b3a2a;
+  background: #f5eadb;
+  color: #3c2a20;
+  padding: 0.6rem 1rem;
+  margin: 0 0 1rem;
 }

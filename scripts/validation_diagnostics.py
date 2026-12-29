@@ -9,7 +9,9 @@ import sys
 from pathlib import Path
 
 
-POLICY = "india-stale-only-v1: GLOBAL and all other 54 national markets are required. Only structurally valid stale India may be unavailable for this period, with zero contribution to calculations and rankings. No stale fallback; India is fetched every run and restored automatically when current and valid."
+# Used only until R writes the policy with its current thresholds.
+POLICY = "partial-coverage-v1 (includes india-stale-only-v1): GLOBAL must pass; failed-market thresholds are in PUBLICATION_POLICY, R/fetch_charts.R."
+PUBLISHABLE = {"pass", "partial"}
 
 
 def write_json(path, value):
@@ -56,6 +58,9 @@ def finalize(directory, fetch_outcome, gate_outcome):
         write_json(directory / "publication-decision.json", dict(
             status="validation-blocked", release_action="fail",
             reason="Freshness gate did not run because source validation/setup did not succeed.",
+            failure_level=report.get("failure_level"),
+            failed_markets=report.get("market_failures") or [],
+            critical_failures=report.get("critical_failures") or [],
             validation_report="validation-report.json"))
     elif gate_outcome == "failure":
         decision_path = directory / "publication-decision.json"
@@ -70,13 +75,20 @@ def finalize(directory, fetch_outcome, gate_outcome):
     # Retained in the job log as well as the artifact; old artifact expiry must
     # not make the market periods and original errors impossible to investigate.
     print(json.dumps(report, indent=2))
-    lines = ["## Source validation diagnostics", "", f"Policy: {POLICY}", "",
-             "| Market | Result / reason | Observed / required period | Attempts | Source |",
-             "|---|---|---|---|---|"]
+    lines = ["## Source validation diagnostics", "", f"Policy: {report.get('coverage_policy') or POLICY}", ""]
     def cell(value):
         if isinstance(value, list):
             value = "; ".join(map(str, value))
         return str(value or "—").replace("|", "&#124;").replace("\n", " ").replace("\r", " ")
+    failures = report.get("market_failures") or []
+    if failures:
+        lines += [f"### Failed markets: {len(failures)} (level: {report.get('failure_level')})", "",
+                  "| Market | Failure | Previous chart available |", "|---|---|---|"]
+        lines += [f"| {cell(item['code'])} | {cell(item['failure_type'])}: {cell(item['errors'])} | "
+                  f"{cell(item.get('shown_chart_period') or 'none')} |" for item in failures]
+        lines.append("")
+    lines += ["| Market | Result / reason | Observed / required period | Attempts | Source |",
+              "|---|---|---|---|---|"]
     for item in [report.get("worldwide_status", {})] + report.get("market_statuses", []):
         lines.append("| " + " | ".join(cell(v) for v in [
             item.get("code"), f"{item.get('status')}: {item.get('failure_type') or ''} {cell(item.get('errors'))}",
@@ -100,4 +112,4 @@ if __name__ == "__main__":
         initialize(args.directory)
     else:
         report = finalize(args.directory, args.fetch_outcome, args.gate_outcome)
-        sys.exit(0 if report.get("complete") and report["validation"]["status"] == "pass" else 1)
+        sys.exit(0 if report.get("complete") and report["validation"]["status"] in PUBLISHABLE else 1)

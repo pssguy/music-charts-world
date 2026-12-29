@@ -15,6 +15,7 @@ required = [
     Path("scripts/render_attempt.sh"),
     Path("scripts/select_render_candidate.py"),
     Path("scripts/finalize_deployment.py"),
+    Path("scripts/merge_chart_history.py"),
 ]
 missing = [str(path) for path in required if not path.is_file()]
 if missing:

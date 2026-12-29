@@ -8,7 +8,7 @@ import argparse
 import json
 import os
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -131,6 +131,34 @@ def read_live_period(manifest_url: str, timeout: float = 15) -> tuple[date | Non
         return None, f"Could not read live deployment manifest: {exc}"
 
 
+def read_live_markets(manifest_url: str, timeout: float = 15) -> set[str] | None:
+    """Return the markets that are current on the live site, or None if unknown."""
+    request = Request(manifest_url, headers={"User-Agent": "MusicCharts.world publication gate"})
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            markets = json.load(response)["successful_markets"]
+    except (HTTPError, URLError, TimeoutError, KeyError, TypeError, ValueError, OSError):
+        return None
+    return {markets} if isinstance(markets, str) else set(markets or [])
+
+
+def repair_decision(
+    decision: PublicationDecision, current: set[str], live: set[str] | None
+) -> tuple[PublicationDecision, list[str]]:
+    """Republish a live week only if markets were gained and none were lost."""
+    if decision.status != "no-new-period" or not live or not current > live:
+        return decision, []
+    return replace(decision, status="repaired-markets", release_action="deploy"), sorted(current - live)
+
+
+def read_validation_report(path: Path) -> dict[str, Any]:
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return report if isinstance(report, dict) else {}
+
+
 def write_github_output(name: str, value: str) -> None:
     output_path = os.environ.get("GITHUB_OUTPUT", "").strip()
     if output_path:
@@ -138,7 +166,9 @@ def write_github_output(name: str, value: str) -> None:
             handle.write(f"{name}={value.replace(chr(10), ' ').replace(chr(13), ' ')}\n")
 
 
-def append_summary(decision: PublicationDecision) -> None:
+def append_summary(
+    decision: PublicationDecision, failures: list[dict[str, Any]], repaired: list[str]
+) -> None:
     live = decision.live_period or "unavailable"
     lines = [
         "## Publication freshness gate",
@@ -150,6 +180,13 @@ def append_summary(decision: PublicationDecision) -> None:
         f"- Source URL: {decision.source_url}",
         f"- Release action: {decision.release_action}",
     ]
+    lines += [
+        f"- Failed market: {item['code']} ({item['failure_type']}); chart available instead: "
+        f"{item.get('shown_chart_period') or 'none'}"
+        for item in failures
+    ]
+    if repaired:
+        lines.append(f"- Markets newly current for this week: {', '.join(repaired)}")
     if decision.warning:
         lines.append(f"- Warning: {decision.warning}")
     if decision.status == "publication-deferred":
@@ -192,6 +229,7 @@ def main(argv: list[str] | None = None) -> int:
         "--output",
         default=str(Path("staging") / "input" / "publication-decision.json"),
     )
+    parser.add_argument("--validation-report", help="default: validation-report.json beside --output")
     args = parser.parse_args(argv)
 
     fetched_period = date.fromisoformat(args.chart_period)
@@ -209,8 +247,23 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     output_path = Path(args.output)
+    report = read_validation_report(
+        Path(args.validation_report) if args.validation_report else output_path.with_name("validation-report.json")
+    )
+    failures = report.get("market_failures") or []
+    repaired: list[str] = []
+    if decision.status == "no-new-period":
+        decision, repaired = repair_decision(
+            decision, set(report.get("successful_markets") or []), read_live_markets(args.manifest_url)
+        )
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(asdict(decision), indent=2) + "\n", encoding="utf-8")
+    output_path.write_text(json.dumps({
+        **asdict(decision),
+        "validation_status": (report.get("validation") or {}).get("status"),
+        "failure_level": report.get("failure_level"),
+        "failed_markets": failures,
+        "repaired_markets": repaired,
+    }, indent=2) + "\n", encoding="utf-8")
 
     for name, value in {
         "expected_period": decision.expected_period,
@@ -220,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
         "manifest_warning": decision.warning or "",
     }.items():
         write_github_output(name, value)
-    append_summary(decision)
+    append_summary(decision, failures, repaired)
     return 1 if decision.release_action == "fail" else 0
 
 
